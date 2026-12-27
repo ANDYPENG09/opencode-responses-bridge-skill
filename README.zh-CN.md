@@ -51,7 +51,7 @@ AI 客户端的自定义模型通道通常只发 OpenAI **Chat Completions** 请
 
 ```
 # 1. 启动代理（Windows 可双击 scripts/start_proxy.bat）
-python3 proxy.py                      # 默认 http://127.0.0.1:8787
+python3 scripts/proxy.py              # 从仓库根目录运行
 # 2. 冒烟测试
 curl http://127.0.0.1:8787/v1/chat/completions \
 	-H "Authorization: Bearer YOUR_API_KEY" -H "Content-Type: application/json" \
@@ -67,6 +67,13 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 | `OPENCODE_UPSTREAM` | `https://opencode.ai/zen/go/v1/responses` | 上游 Responses API 端点 |
 | `PROXY_HOST` | `127.0.0.1` | 监听地址（安全起见勿对外开放） |
 | `PROXY_PORT` | `8787` | 监听端口 |
+| `BRIDGE_MAX_BODY_BYTES` | `67108864` | JSON 请求大小上限，默认 64 MiB，发送大图时可调高 |
+
+请求须包含一个 `Content-Length` 头，JSON 正文须包含 `messages` 数组。上游请填写最终地址，重定向时不会转发密钥。
+流式响应在 `[DONE]` 后关闭连接。判断是否成功时请检查流中的 `error` 事件。
+响应因长度限制或内容过滤而中断时，结束原因分别为 `length` 或 `content_filter`，且不输出未完成的工具调用。
+
+在仓库根目录运行 `python3 -m unittest discover -s tests` 即可离线测试。
 
 > 注意：OpenCode Go 网关的模型 ID **不带前缀**（`gpt-5.6-luna`，不是 `opencode-go/gpt-5.6-luna`），
 > 带前缀会返回 401。
@@ -98,7 +105,7 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 `/tmp/opencode-responses-bridge/`），auth 已脱敏，**技能目录内不产生任何文件**。
 排查「客户端报错但 curl 正常」时，设置 `BRIDGE_DEBUG=1` 重启代理：
 
-- 日志追加记录请求头（Authorization 脱敏）与请求正文前 8000 字符；
+- 日志追加记录请求头名称、Content-Type、Content-Length、Accept 与请求正文前 8000 字符；
 - 调试 dump：`proxy-last-upstream.json`（上游请求）、`proxy-last-error.txt`（上游报错），
   覆盖式写入同一临时目录。
 

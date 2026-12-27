@@ -56,7 +56,7 @@ Responses API → upstream → and back.
 
 ```
 # 1. Start the proxy (on Windows, double-click scripts/start_proxy.bat)
-python3 proxy.py                      # defaults to http://127.0.0.1:8787
+python3 scripts/proxy.py              # from the repository root
 # 2. Smoke test
 curl http://127.0.0.1:8787/v1/chat/completions \
 	-H "Authorization: Bearer YOUR_API_KEY" -H "Content-Type: application/json" \
@@ -72,6 +72,16 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 | `OPENCODE_UPSTREAM` | `https://opencode.ai/zen/go/v1/responses` | Upstream Responses API endpoint |
 | `PROXY_HOST` | `127.0.0.1` | Listen address (do not expose publicly) |
 | `PROXY_PORT` | `8787` | Listen port |
+| `BRIDGE_MAX_BODY_BYTES` | `67108864` | Maximum JSON request size (64 MiB by default). Increase for larger image inputs. |
+
+Send a JSON object with a `messages` array and a single `Content-Length`.
+Use the final upstream URL because redirects do not receive the API key.
+Streams end with `[DONE]` and a closed connection. Check for an SSE `error`
+before treating the stream as successful. Incomplete responses can end with
+`length` or `content_filter` and omit unfinished tool calls.
+
+Run the offline HTTP tests from the repository root with
+`python3 -m unittest discover -s tests`.
 
 > Note: OpenCode Go gateway model IDs have **no prefix** (`gpt-5.6-luna`, not
 > `opencode-go/gpt-5.6-luna`); a prefix returns 401.
@@ -104,7 +114,7 @@ latency) to `proxy-requests.log` under the system temp directory
 the Authorization header is redacted and **no files are ever created inside the skill folder**.
 When "client errors but curl works", restart with `BRIDGE_DEBUG=1`:
 
-- the log additionally records request headers (Authorization redacted) and the request body
+- the log additionally records header names, content type, content length, Accept and the request body
   (first 8000 chars);
 - debug dumps `proxy-last-upstream.json` (upstream request) and `proxy-last-error.txt`
   (upstream error) are written in overwrite mode to the same temp directory.

@@ -39,15 +39,18 @@ Smoke test:
 
 import json
 import os
+import stat
 import tempfile
 import time
-import urllib.request
 import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 UPSTREAM = os.environ.get("OPENCODE_UPSTREAM", "https://opencode.ai/zen/go/v1/responses")
 LISTEN_HOST = os.environ.get("PROXY_HOST", "127.0.0.1")
 LISTEN_PORT = int(os.environ.get("PROXY_PORT", "8787"))
+MAX_BODY_BYTES = int(os.environ.get("BRIDGE_MAX_BODY_BYTES", 64 * 1024 * 1024))
 
 # When set to 1/true/yes/on, the proxy records headers (Authorization redacted)
 # and the request body (first 8000 chars) to the log, and writes debug dump
@@ -67,11 +70,34 @@ FULL_UP_PATH = os.path.join(LOG_DIR, "proxy-last-upstream.json")
 FULL_ERR_PATH = os.path.join(LOG_DIR, "proxy-last-error.txt")
 
 
+def _open_log(path, mode):
+    # Reject linked log paths and, on POSIX, shared writable directories.
+    os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
+    info = os.lstat(LOG_DIR)
+    if not stat.S_ISDIR(info.st_mode) or (
+        os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o022)
+    ):
+        raise OSError("Unsafe log directory")
+
+    def opener(name, flags):
+        if os.path.islink(name):
+            raise OSError("Unsafe log file")
+        fd = os.open(name, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            if os.name == "posix":
+                os.fchmod(fd, 0o600)
+        except OSError:
+            os.close(fd)
+            raise
+        return fd
+
+    return open(path, mode, encoding="utf-8", opener=opener)
+
+
 def _log(msg):
     """Append a line to proxy-requests.log (best-effort, never raises)."""
     try:
-        os.makedirs(LOG_DIR, exist_ok=True)
-        with open(LOG_PATH, "a", encoding="utf-8") as f:
+        with _open_log(LOG_PATH, "a") as f:
             f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
     except Exception:
         pass
@@ -80,8 +106,7 @@ def _log(msg):
 def _dump(path, text):
     """Overwrite a debug dump file (best-effort, never raises)."""
     try:
-        os.makedirs(LOG_DIR, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
+        with _open_log(path, "w") as f:
             f.write(text)
     except Exception:
         pass
@@ -99,6 +124,7 @@ def _convert_tool(tool):
             "name": fn.get("name"),
             "description": fn.get("description", ""),
             "parameters": fn.get("parameters", {}),
+            **({"strict": fn["strict"]} if "strict" in fn else {}),
         }
     return tool
 
@@ -140,10 +166,13 @@ def _content_to_parts(content, target_type="input_text"):
                     parts.append({"type": target_type, "text": txt})
             elif t == "image_url":
                 url = p.get("image_url")
+                detail = url.get("detail") if isinstance(url, dict) else None
                 if isinstance(url, dict):
                     url = url.get("url")
                 if url:
                     parts.append({"type": "input_image", "image_url": url})
+                    if detail:
+                        parts[-1]["detail"] = detail
     return parts or None
 
 
@@ -158,10 +187,10 @@ def _messages_to_input(messages):
             # system messages are folded into top-level 'instructions' at call site
             continue
 
-        if role == "user":
+        if role in ("user", "developer"):
             conv = _content_to_parts(content, target_type="input_text")
             if conv:
-                items.append({"role": "user", "content": conv})
+                items.append({"role": role, "content": conv})
             continue
 
         if role == "assistant":
@@ -223,7 +252,7 @@ def build_responses_payload(req):
         payload["tools"] = [_convert_tool(t) for t in req["tools"]]
     if req.get("tool_choice"):
         payload["tool_choice"] = _convert_tool_choice(req["tool_choice"])
-    for k in ("temperature", "top_p"):
+    for k in ("temperature", "top_p", "parallel_tool_calls"):
         if k in req:
             payload[k] = req[k]
     return payload
@@ -257,12 +286,29 @@ def _extract_text_tools_reasoning(resp):
     return "".join(text_parts), tool_calls, "".join(reasoning_parts)
 
 
+def _finish_reason(resp, has_calls):
+    status = resp.get("status")
+    if resp.get("error") or status not in (None, "completed", "incomplete"):
+        raise ValueError("Unsuccessful upstream response")
+    if status == "incomplete":
+        reason = (resp.get("incomplete_details") or {}).get("reason")
+        if reason == "max_output_tokens":
+            return "length"
+        if reason == "content_filter":
+            return "content_filter"
+        raise ValueError("Incomplete upstream response")
+    return "tool_calls" if has_calls else "stop"
+
+
 def build_chat_response(resp, model):
+    if not isinstance(resp, dict) or not isinstance(resp.get("output"), list):
+        raise ValueError("Invalid upstream response")
     text, tool_calls, reasoning = _extract_text_tools_reasoning(resp)
+    finish = _finish_reason(resp, tool_calls)
     message = {"role": "assistant", "content": text if text else None}
     if reasoning:
         message["reasoning_content"] = reasoning
-    if tool_calls:
+    if finish == "tool_calls":
         message["tool_calls"] = tool_calls
     usage = resp.get("usage", {}) or {}
     return {
@@ -274,7 +320,7 @@ def build_chat_response(resp, model):
             {
                 "index": 0,
                 "message": message,
-                "finish_reason": "tool_calls" if tool_calls else "stop",
+                "finish_reason": finish,
             }
         ],
         "usage": {
@@ -304,79 +350,81 @@ def _chunk(model, delta, finish=None):
 
 def _stream_from_responses(upstream_body, model, wfile):
     """Read Responses API SSE and write Chat Completions SSE to wfile."""
-    wfile.write(_sse(_chunk(model, {"role": "assistant"})).encode("utf-8"))
-    wfile.flush()
 
-    call_map = {}  # item_id -> {id, name, arguments}
-    call_order = []
+    def send(delta, finish=None):
+        wfile.write(_sse(_chunk(model, delta, finish)).encode("utf-8"))
+        wfile.flush()
+
+    send({"role": "assistant"})
+    calls = {}  # item_id -> Chat function call, in first-seen order
+    streamed = set()
+    final = {}
 
     for raw in upstream_body:
-        line = raw.decode("utf-8", "replace").strip()
+        line = raw.decode("utf-8").strip()
         if not line.startswith("data:"):
             continue
         data = line[5:].strip()
         if data == "[DONE]":
-            continue
-        try:
-            evt = json.loads(data)
-        except json.JSONDecodeError:
-            continue
+            break
+        evt = json.loads(data)
         etype = evt.get("type")
+        if etype in ("error", "response.failed", "response.cancelled") or evt.get("error"):
+            raise ValueError("Upstream stream failed")
+        if etype in ("response.completed", "response.incomplete"):
+            final = evt.get("response", {})
+            final.setdefault("status", etype.split(".")[1])
+            break
 
-        if etype == "response.output_text.delta":
-            delta = evt.get("delta", "")
-            if delta:
-                wfile.write(_sse(_chunk(model, {"content": delta})).encode("utf-8"))
-                wfile.flush()
-
-        elif etype == "response.reasoning_summary_text.delta":
-            delta = evt.get("delta", "")
-            if delta:
-                wfile.write(_sse(_chunk(model, {"reasoning_content": delta})).encode("utf-8"))
-                wfile.flush()
-
-        elif etype == "response.output_item.added":
+        if etype in ("response.output_text.delta", "response.reasoning_summary_text.delta"):
+            key = "content" if etype == "response.output_text.delta" else "reasoning_content"
+            if evt.get("delta"):
+                streamed.add(key)
+                send({key: evt["delta"]})
+        elif etype in ("response.output_item.added", "response.output_item.done"):
             item = evt.get("item", {})
             if item.get("type") == "function_call":
-                iid = item.get("id")
-                call_map[iid] = {
-                    "id": item.get("call_id") or iid,
-                    "name": item.get("name"),
-                    "arguments": item.get("arguments") or "",
+                iid = item.get("id") or evt.get("output_index")
+                call = calls.setdefault(iid, {"id": item.get("call_id") or iid})
+                if item.get("call_id"):
+                    call["id"] = item["call_id"]
+                if item.get("name"):
+                    call["name"] = item["name"]
+                if item.get("arguments"):
+                    call["arguments"] = item["arguments"]
+        elif etype in (
+            "response.function_call_arguments.delta",
+            "response.function_call_arguments.done",
+        ):
+            iid = evt.get("item_id") or evt.get("output_index")
+            if iid in calls:
+                if etype.endswith(".done"):
+                    calls[iid]["arguments"] = evt["arguments"]
+                else:
+                    calls[iid]["arguments"] = calls[iid].get("arguments", "") + evt["delta"]
+    else:
+        raise ValueError("Upstream stream ended without a terminal event")
+
+    # A completed response may carry the only copy of the output. Prefer
+    # its complete function calls, but never replay already streamed text.
+    text, tools, reasoning = _extract_text_tools_reasoning(final)
+    finish = _finish_reason(final, tools or calls)
+    if text and "content" not in streamed:
+        send({"content": text})
+    if reasoning and "reasoning_content" not in streamed:
+        send({"reasoning_content": reasoning})
+    if finish == "tool_calls":
+        if not tools:
+            tools = [
+                {
+                    "id": call["id"],
+                    "type": "function",
+                    "function": {"name": call["name"], "arguments": call.get("arguments", "")},
                 }
-                call_order.append(iid)
-
-        elif etype == "response.function_call_arguments.delta":
-            iid = evt.get("item_id")
-            if iid in call_map:
-                call_map[iid]["arguments"] += evt.get("delta", "")
-
-        elif etype == "response.output_item.done":
-            item = evt.get("item", {})
-            if item.get("type") == "function_call":
-                iid = item.get("id")
-                if iid in call_map:
-                    call_map[iid]["name"] = item.get("name", call_map[iid]["name"])
-                    call_map[iid]["arguments"] = item.get("arguments", call_map[iid]["arguments"])
-
-    if call_order:
-        tool_calls = [
-            {
-                "index": i,
-                "id": call_map[k]["id"],
-                "type": "function",
-                "function": {
-                    "name": call_map[k]["name"],
-                    "arguments": call_map[k]["arguments"],
-                },
-            }
-            for i, k in enumerate(call_order)
-        ]
-        wfile.write(_sse(_chunk(model, {"tool_calls": tool_calls})).encode("utf-8"))
-        wfile.flush()
-
-    finish = "tool_calls" if call_order else "stop"
-    wfile.write(_sse(_chunk(model, {}, finish)).encode("utf-8"))
+                for call in calls.values()
+            ]
+        send({"tool_calls": [dict(tool, index=i) for i, tool in enumerate(tools)]})
+    send({}, finish)
     wfile.write(b"data: [DONE]\n\n")
     wfile.flush()
 
@@ -386,135 +434,164 @@ def _stream_from_responses(upstream_body, model, wfile):
 # --------------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 180
 
     def log_message(self, *args):
         pass  # quiet
 
     def do_GET(self):
         if self.path.rstrip("/") == "/health":
-            body = b'{"status":"ok"}'
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._json(200, b'{"status":"ok"}')
         else:
             self.send_error(404)
 
+    def _json(self, status, body):
+        if not isinstance(body, bytes):
+            body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self._headers_sent = True
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _reject(self, status, message):
+        # A rejected request may have unread bytes on the connection.
+        self.close_connection = True
+        self.send_error(status, message)
+
     def do_POST(self):
         if self.path.rstrip("/") not in ("/v1/chat/completions", "/chat/completions"):
-            self.send_error(404, "not found")
+            self._reject(404, "not found")
             return
 
         started = time.time()
-        length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(length) if length else b"{}"
-
-        try:
-            req = json.loads(body.decode("utf-8") or "{}")
-        except json.JSONDecodeError:
-            _log("<<< 400 bad json")
-            self.send_error(400, "bad json")
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get("Transfer-Encoding") is not None or len(lengths) > 1:
+            self._reject(400, "unsupported request framing")
+            return
+        if not lengths:
+            self._reject(411, "Content-Length required")
+            return
+        length = lengths[0].strip()
+        if not length.isascii() or not length.isdecimal():
+            self._reject(400, "invalid Content-Length")
+            return
+        length = length.lstrip("0") or "0"
+        if len(length) > len(str(MAX_BODY_BYTES)) or int(length) > MAX_BODY_BYTES:
+            self._reject(413, "request too large")
             return
 
-        model = req.get("model", "gpt-5.6-luna")
-        auth = self.headers.get("Authorization", "")
-        token = auth.replace("Bearer ", "").replace("Bearer", "").strip()
-
-        # --- logging (privacy-safe by default) ---
-        # Default: one-line summary only. With BRIDGE_DEBUG=1: also log headers
-        # (Authorization redacted) and the request body (first 8000 chars).
-        _log(f">>> {self.command} {self.path} model={model}")
-        if DEBUG:
-            _log(
-                "headers: "
-                + json.dumps(
-                    {
-                        k: (v if k.lower() != "authorization" else "Bearer ***")
-                        for k, v in self.headers.items()
-                    }
-                )
-            )
-            _log("body(first 8000): " + body.decode("utf-8", "replace")[:8000])
-
-        payload = build_responses_payload(req)
-        data = json.dumps(payload).encode("utf-8")
-        if DEBUG:
-            _dump(FULL_UP_PATH, data.decode("utf-8", "replace"))
-
-        upstream_req = urllib.request.Request(UPSTREAM, data=data, method="POST")
-        upstream_req.add_header("Content-Type", "application/json")
-        upstream_req.add_header("User-Agent", BROWSER_UA)
-        upstream_req.add_header("Accept", "application/json, text/event-stream")
-        if token:
-            upstream_req.add_header("Authorization", "Bearer " + token)
-
         try:
-            with urllib.request.urlopen(upstream_req, timeout=180) as resp:
+            body = self.rfile.read(int(length))
+            if len(body) != int(length):
+                raise ValueError("short request")
+            req = json.loads(body.decode("utf-8"))
+            if not isinstance(req, dict) or not isinstance(req.get("messages"), list):
+                raise ValueError("expected a messages array")
+            model = req.get("model", "gpt-5.6-luna")
+            if not isinstance(model, str) or not isinstance(req.get("stream", False), bool):
+                raise ValueError("invalid model or stream")
+            payload = build_responses_payload(req)
+            data = json.dumps(payload).encode("utf-8")
+        except (ValueError, TypeError, AttributeError, RecursionError):
+            self._reject(400, "invalid chat request")
+            return
+
+        auth = self.headers.get("Authorization", "").strip()
+        parts = auth.split(None, 1)
+        token = parts[1] if len(parts) == 2 and parts[0].lower() == "bearer" else auth
+        if "\r" in token or "\n" in token or len(self.headers.get_all("Authorization", [])) > 1:
+            self._reject(400, "invalid authorization")
+            return
+
+        def redact(text):
+            return text.replace(token, "***") if token else text
+
+        _log(f">>> {self.command} {self.path} model={redact(json.dumps(model))}")
+        if DEBUG:
+            headers = {
+                k: v if k.lower() in ("content-length", "content-type", "accept") else "***"
+                for k, v in self.headers.items()
+            }
+            _log("headers: " + redact(json.dumps(headers)))
+            _log("body(first 8000): " + redact(body.decode("utf-8"))[:8000])
+            _dump(FULL_UP_PATH, redact(data.decode("utf-8")))
+
+        self._headers_sent = False
+        try:
+            upstream_req = urllib.request.Request(UPSTREAM, data=data, method="POST")
+            upstream_req.add_header("Content-Type", "application/json")
+            upstream_req.add_header("User-Agent", BROWSER_UA)
+            upstream_req.add_header("Accept", "application/json, text/event-stream")
+            if token:
+                upstream_req.add_unredirected_header("Authorization", "Bearer " + token)
+
+            try:
+                upstream = urllib.request.urlopen(upstream_req, timeout=180)
+            except urllib.error.HTTPError as exc:
+                upstream = exc
+            with upstream as resp:
                 status = resp.getcode()
-                ctype = resp.headers.get("Content-Type", "")
+                ctype = resp.headers.get("Content-Type", "").lower()
                 if status != 200:
-                    err = resp.read().decode("utf-8", "replace")
+                    err = resp.read()
                     if DEBUG:
-                        _dump(FULL_ERR_PATH, err)
-                    _log(f"<<< upstream HTTP {status}" + (f": {err[:500]}" if DEBUG else ""))
-                    self.send_response(status)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(err.encode("utf-8"))))
-                    self.end_headers()
-                    self.wfile.write(err.encode("utf-8"))
+                        _dump(FULL_ERR_PATH, redact(err.decode("utf-8", "replace")))
+                    _log(f"<<< upstream HTTP {status}")
+                    self._json(status, err)
                     return
 
-                if payload.get("stream") or "text/event-stream" in ctype:
-                    _log(f"<<< 200 streaming ({int((time.time() - started) * 1000)}ms)")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.send_header("Cache-Control", "no-cache")
-                    self.send_header("Connection", "keep-alive")
-                    self.end_headers()
-                    _stream_from_responses(resp, model, self.wfile)
+                is_sse = "text/event-stream" in ctype
+                if is_sse or (payload["stream"] and "application/json" not in ctype):
+                    events = resp
                 else:
-                    raw = resp.read().decode("utf-8", "replace")
-                    try:
-                        upstream = json.loads(raw)
-                    except json.JSONDecodeError:
-                        upstream = {"raw": raw}
-                    out = build_chat_response(upstream, model)
-                    out_bytes = json.dumps(out, ensure_ascii=False).encode("utf-8")
-                    _log(f"<<< 200 json ({int((time.time() - started) * 1000)}ms)")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(out_bytes)))
-                    self.end_headers()
-                    self.wfile.write(out_bytes)
-        except urllib.error.HTTPError as e:
-            err = e.read().decode("utf-8", "replace")
-            if DEBUG:
-                _dump(FULL_ERR_PATH, err)
-            _log(f"<<< upstream HTTPError {e.code}" + (f": {err[:500]}" if DEBUG else ""))
-            self.send_response(e.code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(err.encode("utf-8"))))
-            self.end_headers()
-            self.wfile.write(err.encode("utf-8"))
-        except Exception as e:  # noqa
-            _log(f"<<< exception: {str(e)[:500]}" if DEBUG else f"<<< exception: {type(e).__name__}")
-            msg = json.dumps({"error": str(e)}).encode("utf-8")
-            self.send_response(502)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(msg)))
-            self.end_headers()
-            self.wfile.write(msg)
+                    result = json.loads(resp.read().decode("utf-8"))
+                    if not payload["stream"]:
+                        out = build_chat_response(result, model)
+                        self._json(200, out)
+                        _log(f"<<< 200 json ({int((time.time() - started) * 1000)}ms)")
+                        return
+                    # Some upstreams ignore stream=true and send a single JSON response.
+                    build_chat_response(result, model)  # validate before sending headers
+                    events = [_sse({"type": "response.completed", "response": result}).encode()]
+
+                # Without a Content-Length or chunked encoding, EOF frames the
+                # response. [DONE] alone does not end an HTTP/1.1 body.
+                self.close_connection = True
+                self._headers_sent = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    _stream_from_responses(events, model, self.wfile)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                except Exception as exc:
+                    # HTTP status is already committed. Never emit a second
+                    # status line or mark a partial tool call as successful.
+                    _log(f"<<< stream error: {type(exc).__name__}")
+                    self.wfile.write(_sse({"error": {"message": "Upstream stream failed"}}).encode())
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+                _log(f"<<< 200 streaming ({int((time.time() - started) * 1000)}ms)")
+        except Exception as exc:
+            _log(f"<<< exception: {type(exc).__name__}")
+            if not self._headers_sent:
+                self._json(502, {"error": {"message": "Invalid or unavailable upstream response"}})
+            self.close_connection = True
 
 
 def main():
-    os.makedirs(LOG_DIR, exist_ok=True)
     server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
     print(
         f"OpenCode Responses Bridge listening on "
         f"http://{LISTEN_HOST}:{LISTEN_PORT}/v1/chat/completions"
     )
-    print(f"Upstream: {UPSTREAM}")
+    print(f"Upstream host: {urlsplit(UPSTREAM).hostname}")
     print(f"Log file: {LOG_PATH}")
     print(
         f"Debug mode: {'ON' if DEBUG else 'OFF — set BRIDGE_DEBUG=1 to log request bodies and write debug dumps'}"
